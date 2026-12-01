@@ -72,3 +72,30 @@ The indicator follow-up SHA256 `17f265fff199d003b66452a2283eb806eabc42968b24a3e2
 Final launch copy/layout delta94c5fdd6 is independently approved. Standard, notice and contract/recovery mock tests passed;390px one-line and320px short-screen notice checks made zeroNoosrequests. A real public one-session verification and scoped removal follow publication; do not claim their result before its receipt.
 
 Launch delta4481d630 is independently approved: Ideaflow identity disclosure, grouped notice controls, short-screen layout and polite stateful button labels. The enabled endpoint is exactly the accepted Noos URL. Root accepted the backend pilot receipt and authorized publication; the distinct release still requires its public one-session verification receipt.
+
+## Export transfer receipts
+
+Open the recording diagnostics panel and select **Export transfer receipts**.
+Harmony downloads `harmony-transfer-receipts.json` from this browser's local
+transfer store. The export works with recording off or the browser offline.
+It does not enroll a device, contact Noos, request microphone access, or read
+recording content. The file contains no credentials, session IDs, recording
+payloads, URLs, or raw error text.
+
+Version 1 reports the browser's connectivity hint, local store availability,
+and outstanding transfer and removal task counts. The counts include tasks
+retained for a retry or after a failure. They describe the local outbox at
+export time. They do not measure recordings stored by Noos.
+
+A save receipt records when this browser accepted the server's session start
+or finalization acknowledgement. A removal receipt records when the browser
+accepted completed server cleanup and includes the acknowledged count when
+available. The timestamps come from this browser, and neither receipt proves
+the current state of any recording. A partially acknowledged removal remains
+outstanding. A local-only removal has no server receipt. Missing, expired, or
+unavailable evidence appears as null. The two latest receipts are retained
+locally for up to 30 days, independently of the recording toggle.
+
+The local export does not add any API route or change the device's write and
+delete permissions. Browser regression coverage uses only synthetic responses
+and a network-intercepted Chromium session.
