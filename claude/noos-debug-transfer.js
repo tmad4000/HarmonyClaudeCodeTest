@@ -154,6 +154,34 @@
   // Atomically bind only an existing, still authorized task. Never reinsert a deleted task.
   authorize(id,owner,bind=true,startAttempt=false){return this.mutate((tx,c,u,done,g)=>{const now=Date.now();if(c.lease&&c.lease.owner!==owner&&c.lease.until>now){done(null);return;}const ts=tx.objectStore('tasks'),r=ts.get(id);r.onsuccess=g(()=>{const t=r.result;if(!t||t.failed||t.lostOnDevice){done(null);return;}const deletion=t.type.startsWith('delete');if(!deletion&&(!c.enabled||c.deletePending||c.tombstones?.['id:'+t.session]||queueGeneration(t)!==c.generation)){done(null);return;}if(c.block>now){done({blocked:c.block});return;}if(bind){if(!deletion&&t.epoch!==null&&t.epoch!==c.epoch){t.failed='stale epoch';t.ready=0;ts.put(t);done(null);return;}if(t.epoch==null)t.epoch=c.epoch;if(startAttempt){t.attemptCount=Math.min(1000000,(Number.isSafeInteger(t.attemptCount)&&t.attemptCount>=0?t.attemptCount:0)+1);if(!Number.isSafeInteger(t.attemptTrackingStarted)||t.attemptTrackingStarted<0||t.attemptTrackingStarted>now)t.attemptTrackingStarted=now;}ts.put(t);}c.lease={owner,until:now+30000};done({task:t,control:c});});});}
   release(owner){return this.mutate((tx,c,u,done)=>{if(c.lease?.owner===owner)delete c.lease;done();});}
+  async receiptSnapshot(){
+   const db=await this.db;
+   return new Promise((resolve,reject)=>{
+    const tx=db.transaction(['config','tasks'],'readonly'),tasks=tx.objectStore('tasks');
+    const control=tx.objectStore('config').get('control');
+    const outstanding=tasks.count();
+    // Priority 0 is reserved for removal tasks. Count index keys without loading payloads.
+    const removals=tasks.index('order').count(IDBKeyRange.bound([0],[1],false,true));
+    tx.oncomplete=()=>{
+     const now=Date.now();
+     const acceptedAt=receipt=>Number.isSafeInteger(receipt?.at)&&receipt.at>=now-AGE&&receipt.at<=now
+      ?new Date(receipt.at).toISOString():null;
+     const save=control.result?.lastServerSave,removal=control.result?.lastServerRemoval;
+     const savedAt=acceptedAt(save),removedAt=acceptedAt(removal);
+     resolve({
+      storage:'available',
+      outstandingTasks:outstanding.result,
+      outstandingRemovalTasks:removals.result,
+      lastServerSave:savedAt&&['begin','end'].includes(save.checkpoint)?{receivedAt:savedAt,checkpoint:save.checkpoint}:null,
+      lastServerRemoval:removedAt&&['session','browser'].includes(removal.scope)?{
+       receivedAt:removedAt,scope:removal.scope,
+       deletedCount:Number.isSafeInteger(removal.deletedCount)&&removal.deletedCount>=0?removal.deletedCount:null,
+      }:null,
+     });
+    };
+    tx.onerror=tx.onabort=()=>reject(tx.error||new Error('Transfer receipt snapshot unavailable'));
+   });
+  }
   receipt(task,reply){return this.mutate((tx,c,u,done,g)=>{const ts=tx.objectStore('tasks'),r=ts.get(task.id);r.onsuccess=g(()=>{
    if(!r.result){done(false);return;}
    if(['begin','end','heartbeat'].includes(task.type)){
@@ -165,12 +193,21 @@
     });
    }
    if(task.type==='deleteAll'){if(c.deletePending!==task.operation){done(false);return;}c.epoch=reply.epoch;c.deletePending=null;if(c.policyResumeOn)c.enabled=true;delete c.policyResumeOn;const d=tx.objectStore('config').get('device');d.onsuccess=g(()=>{if(d.result)tx.objectStore('config').put({...d.result,epoch:reply.epoch},'device');});}
+   if(['begin','end'].includes(task.type)&&reply.saved===true&&reply.id===task.session&&reply.epoch===task.epoch&&
+      r.result.type===task.type&&queueGeneration(r.result)===c.generation&&queueGeneration(task)===c.generation&&
+      task.epoch===c.epoch&&c.enabled&&!c.deletePending&&!c.tombstones?.['id:'+task.session]){
+    c.lastServerSave={at:Date.now(),checkpoint:task.type};
+   }
+   if(['delete','deleteAll'].includes(task.type)&&reply.deleted===true&&reply.cleanupComplete===true&&reply.reconciliationRequired===false){
+    c.lastServerRemoval={at:Date.now(),scope:task.type==='deleteAll'?'browser':'session',
+     deletedCount:Number.isSafeInteger(reply.deletedCount)&&reply.deletedCount>=0?reply.deletedCount:null};
+   }
    u.bytes=Math.max(0,u.bytes-(r.result.bytes||0));ts.delete(task.id);if(!['heartbeat','diagnostic'].includes(task.type)){c.block=0;c.retry=1000;}tx.objectStore('config').put(u,'usage');done(true);
   });});}
   defer(error,generation){return this.mutate((tx,c,u,done)=>{if(generation!==undefined&&c.generation!==generation){done(c.block||0);return;}c.retry=Math.max(error.retryAfter||0,Math.min(60000,(c.retry||1000)*2));c.block=Date.now()+c.retry;done(c.block);});}
   permanent(task,message){return this.mutate((tx,c,u,done,g)=>{if(task.session&&!task.type.startsWith('delete')){const ss=tx.objectStore('sessions'),s=ss.get(task.session);s.onsuccess=g(()=>{if(s.result)ss.put({...s.result,eligible:false,failed:message});});}const ts=tx.objectStore('tasks'),r=task.session?ts.index('session').openCursor(IDBKeyRange.only(task.session)):ts.openCursor(IDBKeyRange.only(task.id));r.onsuccess=g(()=>{const x=r.result;if(x){x.update({...x.value,failed:message,ready:0});x.continue();}else done();});});}
   retryFailed(){return this.mutate((tx,c,u,done,g)=>{const r=tx.objectStore('tasks').openCursor();r.onsuccess=g(()=>{const x=r.result;if(x){if(x.value.failed&&!x.value.lostOnDevice&&!x.value.invalidGeneration)x.update({...x.value,failed:null,ready:payloadReady(x.value)});x.continue();}else done();});});}
-  prune(now=Date.now()){return this.mutate((tx,c,u,done,g)=>{const ss=tx.objectStore('sessions'),r=ss.index('created').openCursor(IDBKeyRange.upperBound(now-AGE));let removed=0;r.onsuccess=g(()=>{const x=r.result;if(!x){tx.objectStore('config').put(u,'usage');done(removed);return;}const q=tx.objectStore('tasks').index('session').openCursor(IDBKeyRange.only(x.value.id));q.onsuccess=g(()=>{const t=q.result;if(t){if(!t.value.type.startsWith('delete')){u.bytes=Math.max(0,u.bytes-(t.value.bytes||0));t.delete();}t.continue();}else{u.bytes=Math.max(0,u.bytes-(x.value.metadataBytes||0));x.delete();u.count=Math.max(0,u.count-1);removed++;x.continue();}});});});}
+  prune(now=Date.now()){return this.mutate((tx,c,u,done,g)=>{for(const key of ['lastServerSave','lastServerRemoval'])if(c[key]?.at<now-AGE)delete c[key];const ss=tx.objectStore('sessions'),r=ss.index('created').openCursor(IDBKeyRange.upperBound(now-AGE));let removed=0;r.onsuccess=g(()=>{const x=r.result;if(!x){tx.objectStore('config').put(u,'usage');done(removed);return;}const q=tx.objectStore('tasks').index('session').openCursor(IDBKeyRange.only(x.value.id));q.onsuccess=g(()=>{const t=q.result;if(t){if(!t.value.type.startsWith('delete')){u.bytes=Math.max(0,u.bytes-(t.value.bytes||0));t.delete();}t.continue();}else{u.bytes=Math.max(0,u.bytes-(x.value.metadataBytes||0));x.delete();u.count=Math.max(0,u.count-1);removed++;x.continue();}});});});}
  }
  class NoosDebugTransfer {
   constructor(debug,endpoint){this.debug=debug;this.endpoint=endpoint.replace(/\/$/,'');this.store=new TransferDB();this.owner=crypto.randomUUID();this.operation=0;this.state='idle';this.accepting=debug.enabled;this.handlesToggle=true;this.writes=Promise.resolve();this.rowGenerations=new Map();this.enableReady=Promise.resolve();this.inventory=debug.rows().then(rows=>new Set(rows.map(r=>r.id)));this.originalWrite=debug.write.bind(debug);this.installUI();
@@ -180,7 +217,43 @@
    debug.panel.querySelector('input').addEventListener('change',()=>{this.setEnabled(debug.enabled,!!debug.suppressPreferenceWrite).catch(e=>this.failStorage(e));});window.addEventListener('storage',e=>{if(e.key===(debug.preferenceKey||'harmony-debug-v2')&&e.newValue==='off'){this.operation++;this.controller?.abort();this.forceOff();}});window.addEventListener('online',()=>this.schedule());document.addEventListener('visibilitychange',()=>{if(!document.hidden)this.syncControl().then(()=>{if(!this.noticed)this.revealNotice();this.schedule();}).catch(e=>this.failStorage(e));});
    this.maintenance=setInterval(()=>this.store.prune().then(n=>{if(n)this.status('Expired offline debug transfers removed after 30 days.');this.schedule();}).catch(e=>this.failStorage(e)),60000);
   }
-  installUI(){const d=this.debug,p=d.panel;const status=document.createElement('p');status.id='noosTransferStatus';status.className='hint';p.append(status);this.statusNode=status;const del=document.createElement('button');del.type='button';del.textContent='Delete my recordings';del.onclick=()=>{if(confirm('Remove every recording sent from this browser and turn Recording off? This ends access at once; backup copies may last longer.'))this.deleteAll().catch(e=>this.status('Deletion pending: '+e.message));};p.append(del);const retry=document.createElement('button');retry.type='button';retry.textContent='Retry sending';retry.onclick=()=>{this.storageFailed=false;this.captureError=null;this.permanentError=null;this.failureReason=null;this.limitError=false;this.store.retryFailed().then(()=>this.schedule()).catch(e=>this.failStorage(e));};p.append(retry);const notice=document.getElementById('firstDebugNotice');notice.hidden=!d.enabled;notice.classList.add('beta-upload-notice');notice.firstChild.textContent='Beta: mic audio sent to Ideaflow to debug ';const hint=p.querySelector('p.hint');if(hint)hint.textContent='Ideaflow (Jacob Cole and those working on Harmony with him, including AI assistants) receives microphone audio, app sound and technical readings for debugging this beta. Ideaflow can open a recording for 30 days. After that it cannot be opened and its stored file is removed. Inaccessible backup copies may persist longer; their cleanup time is not yet known. Removing a recording ends access right away. Offline transfers are capped at100 MiB / 200 sessions and expire after 30 days. Private: never published or shared.';}
+  installUI(){const d=this.debug,p=d.panel;const status=document.createElement('p');status.id='noosTransferStatus';status.className='hint';p.append(status);this.statusNode=status;const del=document.createElement('button');del.type='button';del.textContent='Delete my recordings';del.onclick=()=>{if(confirm('Remove every recording sent from this browser and turn Recording off? This ends access at once; backup copies may last longer.'))this.deleteAll().catch(e=>this.status('Deletion pending: '+e.message));};p.append(del);const retry=document.createElement('button');retry.type='button';retry.textContent='Retry sending';retry.onclick=()=>{this.storageFailed=false;this.captureError=null;this.permanentError=null;this.failureReason=null;this.limitError=false;this.store.retryFailed().then(()=>this.schedule()).catch(e=>this.failStorage(e));};p.append(retry);this.installReceiptExport(p);const notice=document.getElementById('firstDebugNotice');notice.hidden=!d.enabled;notice.classList.add('beta-upload-notice');notice.firstChild.textContent='Beta: mic audio sent to Ideaflow to debug ';const hint=p.querySelector('p.hint');if(hint)hint.textContent='Ideaflow (Jacob Cole and those working on Harmony with him, including AI assistants) receives microphone audio, app sound and technical readings for debugging this beta. Ideaflow can open a recording for 30 days. After that it cannot be opened and its stored file is removed. Inaccessible backup copies may persist longer; their cleanup time is not yet known. Removing a recording ends access right away. Offline transfers are capped at100 MiB / 200 sessions and expire after 30 days. Private: never published or shared.';}
+  installReceiptExport(panel){
+   const button=document.createElement('button');
+   button.type='button';
+   button.textContent='Export transfer receipts';
+   button.title='Download local transfer status as JSON';
+   panel.append(button);
+   const feedback=document.createElement('p');
+   feedback.className='hint';
+   feedback.setAttribute('role','status');
+   panel.append(feedback);
+   button.addEventListener('click',async()=>{
+    button.disabled=true;
+    try{
+     const snapshot=await this.store.receiptSnapshot().catch(()=>({
+      storage:'unavailable',outstandingTasks:null,outstandingRemovalTasks:null,
+      lastServerSave:null,lastServerRemoval:null,
+     }));
+     const report={
+      version:1,scope:'this_browser',exportedAt:new Date().toISOString(),
+      connectivity:navigator.onLine===false?'browser_reports_offline':navigator.onLine===true?'browser_reports_online':'unknown',
+      ...snapshot,
+     };
+     const url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)+'\n'],{type:'application/json'}));
+     const link=document.createElement('a');
+     link.href=url;
+     link.download='harmony-transfer-receipts.json';
+     panel.append(link);
+     try{link.click();}finally{link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+     feedback.textContent='Transfer receipt download started.';
+    }catch(_){
+     feedback.textContent='Could not export transfer receipts.';
+    }finally{
+     button.disabled=false;
+    }
+   });
+  }
   revealNotice(){
    this.noticed=false;const ticket=this.noticeOperation=(this.noticeOperation||0)+1;
    if(!this.accepting||!this.debug.enabled||document.hidden)return;
